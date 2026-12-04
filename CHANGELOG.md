@@ -12,6 +12,10 @@ la lecture de référence pour comprendre le code.
 
 ## [Non publié]
 
+### Corrigé
+
+- Accessibilité : les petites mentions en terre cuite sont plus foncées (contraste suffisant) et le lien « journal des versions » est souligné.
+
 ## [0.16.0] - 2026-11-16
 
 ### Ajouté
