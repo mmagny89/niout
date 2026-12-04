@@ -4,10 +4,6 @@
 import AxeBuilder from '@axe-core/playwright';
 import { expect, test } from '@playwright/test';
 
-// Dette d'accessibilité connue, actée par Mylène le 2026-12-04 : contraste de .text-encre-600 et liens
-// de texte sans soulignement (hover:text-lapis-600). À corriger, puis retirer cette liste.
-const DETTE_AXE = ['color-contrast', 'link-in-text-block'];
-
 const PAGES = [
   { id: 'accueil', path: '/' },
   { id: 'connexion', path: '/connexion' },
@@ -16,13 +12,15 @@ const PAGES = [
 
 for (const { id, path } of PAGES) {
   test(`@smoke ${id} : répond, ne déborde pas, sans violation axe`, async ({ page }) => {
+    // Sans animation d'entrée : axe mesurerait le contraste d'un texte à mi-fondu, qui n'est pas celui que lit l'utilisateur.
+    await page.emulateMedia({ reducedMotion: 'reduce' });
     const reponse = await page.goto(path);
     expect(reponse?.status()).toBeLessThan(400);
 
     const debordement = await page.evaluate(() => document.documentElement.scrollWidth - document.documentElement.clientWidth);
     expect(debordement, 'défilement horizontal').toBeLessThanOrEqual(0);
 
-    const resultat = await new AxeBuilder({ page }).exclude('.sf-toolbar').disableRules(DETTE_AXE).withTags(['wcag2a', 'wcag2aa']).analyze();
+    const resultat = await new AxeBuilder({ page }).exclude('.sf-toolbar').withTags(['wcag2a', 'wcag2aa']).analyze();
     expect(resultat.violations.map((v) => `${v.id} : ${v.nodes.map((n) => n.target.join(' ')).join(' | ')}`)).toEqual([]);
   });
 }
