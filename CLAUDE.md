@@ -70,6 +70,14 @@ Portes qualité — les quatre doivent passer avant un merge (mêmes commandes q
 - Audit des dépendances : `docker compose exec php composer audit`
 - Tests : `docker compose exec php php bin/phpunit`
 
+Niveaux de contrôle (`.claude/rules/tests.md`) : sur une branche, seulement le concerné
+(`make test-only`… ici `docker compose exec php php bin/phpunit <chemin>`, et `make test-ui-cible`
+pour Playwright) ; **fusion dans `develop`/`main` par `make merger BRANCHE=…`** (contrôle complet : les
+quatre portes, `ci-local.sh`, tous les parcours Playwright), jamais un `git merge` nu ; push léger
+(`make controle-leger`). Playwright vit dans `e2e/` (`make test-ui`, aucun Node sur le poste). La CI
+ne rejoue que `statique`, `tests` et `@smoke`. Dette connue du smoke : `DETTE_AXE` dans
+`e2e/tests/smoke.spec.ts` (contraste, liens sans soulignement).
+
 Cinquième porte, hors CI car elle ne dépend pas du code applicatif — le dépôt
 étant public, elle vérifie ce qu'un tiers y lit : `.claude/scripts/check-gouvernance.sh`
 (licence, `SECURITY.md`, `CHANGELOG.md`, badges, étiquettes de version, absence
