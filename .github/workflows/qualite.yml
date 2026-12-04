@@ -1,29 +1,53 @@
-# Portes qualite et deploiement.
+# Portes qualite et deploiement, economes en minutes Actions (compte gratuit : 2 000 par mois,
+# partagees entre les depots prives, chaque job etant arrondi a la minute superieure).
 #
-# Une porte = un job, nomme par ce qu'il prouve (skill
-# ci-pipeline-standards). Les portes s'enchainent par cout croissant, et
-# celles qui ne se doivent rien tournent en parallele.
-# Contraintes d'infrastructure : .claude/rules/stack-conventions.md, section ci/qualite.
+# Les portes s'enchainent (`needs`) : une porte rouge arrete les suivantes, sans minute perdue.
+#
+#   statique ──► tests ──► interface (@smoke) ──► deploiement
+#
+#   - pull_request (hors brouillon) : statique, tests ; interface (@smoke) seulement si
+#     l'interface change (templates, assets, public, translations, e2e, docker, compose) ;
+#   - push sur main (release) et lancement manuel : toutes les portes, @smoke compris ;
+#   - push sur develop : rien. La PR et le controle complet local ont deja verifie le resultat.
+#
+# Le parcours Playwright COMPLET se joue en local avant la fusion dans develop ou main
+# (`make avant-merge`, hook pre-merge-commit, `make merger`) ; la CI n'en rejoue que @smoke.
+# Une PR ou une release qui ne touche que la documentation ne lance rien.
+# Le lancement manuel n'apparait qu'une fois ce fichier present sur la branche par defaut.
 #
 # Le nom du workflow est le texte du badge du README (badges-readme.md) :
 # il est commun a tous les depots de l'agence et ne se renomme pas.
+
 name: Qualité et déploiement
 
 on:
   push:
-    branches: [main, develop]
+    branches: [main]
+    paths-ignore: ['docs/**', '**.md']
   pull_request:
     branches: [main, develop]
+    # ready_for_review : un brouillon passe en revue lance enfin les portes.
+    types: [opened, synchronize, reopened, ready_for_review]
+    paths-ignore: ['docs/**', '**.md']
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+# Un nouveau push sur la meme PR annule le passage precedent. Jamais hors PR :
+# un deploiement ne s'interrompt pas en route.
+concurrency:
+  group: qualite-${{ github.event_name == 'pull_request' && github.ref || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 # Le code applicatif vit dans app/, la racine ne porte que l'infrastructure
-# (section manifeste/fichiers). Les jobs qui ne font aucun checkout — agregateur et
-# deploiement — remettent ce chemin a la racine.
+# (section manifeste/fichiers). Les jobs qui n'y travaillent pas remettent ce chemin a la racine.
 defaults:
   run:
     working-directory: app
 
 env:
-  # Suit PHP_VERSION du .env racine — jamais plus recente que l'image de
+  # Suit PHP_VERSION du .env racine — la BRANCHE, jamais plus recente que l'image de
   # production. Toute montee de version touche les deux fichiers, plus le
   # defaut de .github/actions/php/action.yml.
   PHP_VERSION: '8.5'
@@ -35,123 +59,76 @@ env:
   APP_ENV: test
   DATABASE_URL: 'postgresql://app:app@127.0.0.1:5432/app?serverVersion=18&charset=utf8'
   # Meme raison que DATABASE_URL : compose.yml injecte ces deux variables, donc
-  # app/.env ne les declare pas (regle de non-duplication). Le post-install-cmd
-  # de Composer compile le conteneur et echouerait sans elles, dans tous les
-  # jobs. Le transport null convient — la CI ne doit joindre personne.
+  # app/.env ne les declare pas (regle de non-duplication). Le transport null
+  # convient — la CI ne doit joindre personne.
   MAILER_DSN: 'null://null'
   MAILER_FROM: noreply@niout.test
 
 jobs:
-  # --- Porte 1 — rien en amont : c'est la moins chere, elle garde les autres.
-  coherence:
-    name: Cohérence du dépôt
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v7
-      - uses: ./.github/actions/php
 
-      # Plus de « || true » : il avalait un composer.json reellement
-      # invalide. La garde sur le fichier suffit.
-      - name: Coherence de composer.json
+  # Porte 1 : controles statiques, sans base ni service. Ils s'executent tous, meme si l'un
+  # echoue, pour tout corriger en un passage. Les portes suivantes n'attendent que cette porte verte.
+  statique:
+    name: Qualité — statique
+    if: github.event.pull_request.draft != true
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    outputs:
+      # « true » quand l'interface a pu changer : decide du job interface sur une PR.
+      ui: ${{ steps.perimetre.outputs.ui }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          # Sur une PR, le commit de fusion et son premier parent (la branche cible) :
+          # de quoi lister les fichiers touches, sans cloner l'historique.
+          fetch-depth: 2
+
+      - name: Perimetre de l'interface
+        id: perimetre
         run: |
-          if [ -f composer.json ]; then
-            composer validate --strict --no-check-publish
+          if [ "${{ github.event_name }}" != "pull_request" ]; then
+            echo "ui=true" >> "$GITHUB_OUTPUT"
           else
-            echo "composer.json absent — etape ignoree."
+            git diff --name-only HEAD^1 HEAD 2>/dev/null \
+              | grep -qE '^(app/(templates|assets|public|translations)/|e2e/|docker/|compose.*\.yml$)' \
+              && echo "ui=true" >> "$GITHUB_OUTPUT" || echo "ui=false" >> "$GITHUB_OUTPUT"
           fi
 
+      - uses: ./.github/actions/php
+        id: php
+
+      - name: Coherence de composer.json
+        run: composer validate --strict --no-check-publish
+
+      - name: Audit des dependances
+        if: ${{ !cancelled() && steps.php.outcome == 'success' }}
+        run: composer audit
+
       - name: Lints Symfony
+        if: ${{ !cancelled() && steps.php.outcome == 'success' }}
         run: |
-          [ -f bin/console ] || { echo "bin/console absent — ignore."; exit 0; }
-          php bin/console lint:twig templates 2>/dev/null || true
+          php bin/console lint:twig templates
           php bin/console lint:yaml config
           php bin/console lint:container
 
-  # --- Porte 2 — ne depend de rien : une vulnerabilite connue est vraie que
-  # le code soit bien indente ou non, et c'est la seule porte dont l'echec
-  # peut exiger une action le jour meme.
-  securite:
-    name: Audit des dépendances
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v7
-      - uses: ./.github/actions/php
-
-      # Bloquant : « cmd || true » avalerait une vulnerabilite connue.
-      - name: Audit des dependances
-        run: |
-          [ -f composer.lock ] || { echo "composer.lock absent — ignore."; exit 0; }
-          composer audit
-
-  # --- Porte 3
-  style:
-    name: Style de code
-    needs: coherence
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v7
-      - uses: ./.github/actions/php
-
-      # Une porte ignoree doit se voir sans ouvrir le job : sinon elle le
-      # reste pour toujours. D'ou le resume d'execution, lisible depuis la
-      # pull request.
       - name: Style du code
-        run: |
-          if [ -x vendor/bin/php-cs-fixer ]; then
-            vendor/bin/php-cs-fixer fix --dry-run --diff
-          else
-            echo "⊘ **Style de code** — PHP CS Fixer absent. L'activer : \`composer require --dev friendsofphp/php-cs-fixer\`" >> "$GITHUB_STEP_SUMMARY"
-            echo "PHP CS Fixer absent — porte ignoree."
-          fi
+        if: ${{ !cancelled() && steps.php.outcome == 'success' }}
+        run: vendor/bin/php-cs-fixer fix --dry-run --diff
 
-  # --- Porte 4
-  analyse:
-    name: Analyse statique
-    needs: coherence
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v7
-      - uses: ./.github/actions/php
-
+      # phpstan-symfony lit le conteneur compile en environnement dev, chemin fige dans
+      # phpstan.neon : sans ce rechauffage, l'analyse echoue sur « Container ... does not exist ».
       - name: Analyse statique
+        if: ${{ !cancelled() && steps.php.outcome == 'success' }}
         run: |
-          if [ -x vendor/bin/phpstan ]; then
-            # phpstan-symfony lit le conteneur compile en environnement
-            # dev, chemin fige dans phpstan.neon. La CI tournant en
-            # APP_ENV=test, var/cache/dev n'existe pas sans ce
-            # rechauffage et l'analyse echoue sur « Container ... does
-            # not exist ».
-            [ -f bin/console ] && php bin/console cache:warmup --env=dev
-            vendor/bin/phpstan analyse --no-progress --error-format=github
-          else
-            echo "⊘ **Analyse statique** — PHPStan absent. L'activer : \`composer require --dev phpstan/phpstan\`" >> "$GITHUB_STEP_SUMMARY"
-            echo "PHPStan absent — porte ignoree."
-          fi
+          php bin/console cache:warmup --env=dev
+          vendor/bin/phpstan analyse --no-progress --error-format=github
 
-  # --- Porte 5 — frontieres entre couches ou modules.
-  frontieres:
-    name: Frontières du code
-    needs: coherence
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v7
-      - uses: ./.github/actions/php
-
-      - name: Frontieres du code
-        run: |
-          if [ -x vendor/bin/deptrac ] && [ -f deptrac.yaml ]; then
-            vendor/bin/deptrac analyse --no-progress
-          else
-            echo "⊘ **Frontières du code** — Deptrac non configuré. L'activer : \`composer require --dev deptrac/deptrac\`, puis écrire \`deptrac.yaml\`" >> "$GITHUB_STEP_SUMMARY"
-            echo "Deptrac non configure — porte ignoree."
-          fi
-
-  # --- Porte 6 — la plus chere : elle attend que le code soit propre et
-  # analyse avant d'allumer une base de donnees.
+  # Porte 2 : schema, migrations et PHPUnit, sur une base neuve.
   tests:
-    name: Tests unitaires et d'intégration
-    needs: [style, analyse]
+    name: Qualité — tests
+    needs: statique
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     # Suit POSTGRES_VERSION du .env racine, comme PHP_VERSION ci-dessus.
     services:
       database:
@@ -168,117 +145,69 @@ jobs:
           --health-timeout 5s
           --health-retries 10
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: ./.github/actions/php
 
-      # Les tests fonctionnels touchent la base : le schema de test (suffixe _test
-      # de Doctrine) se construit par les migrations, comme en production. Sans
-      # cette etape, tout test qui ecrit echoue sur « relation ... does not exist »,
-      # alors que la base de developpement, elle, est a jour.
-      - name: Base de test
+      # La base de test (suffixe _test de Doctrine) est neuve et construite par les seules
+      # migrations : la validation du schema se fait ici, avant que les tests ne l'utilisent.
+      - name: Schema et migrations
         run: |
-          ls migrations/*.php >/dev/null 2>&1 || { echo "Aucune migration — etape ignoree."; exit 0; }
-          php bin/console doctrine:database:create --env=test --if-not-exists --no-interaction
-          php bin/console doctrine:migrations:migrate --env=test --no-interaction
-
-      # Les gabarits referencent la feuille de style : sans compilation, toute
-      # page echoue au rendu sur « Unable to find asset "tailwindcss" » et
-      # des dizaines de tests tombent d'un coup. Ignoree sans le bundle.
-      - name: Compilation de la feuille de style
-        run: |
-          [ -f bin/console ] || { echo "bin/console absent — ignore."; exit 0; }
-          if php bin/console list tailwind --raw 2>/dev/null | grep -q '^tailwind:build'; then
-            php bin/console tailwind:build
-          else
-            echo "Bundle Tailwind absent — etape ignoree."
-          fi
-
-      # symfony/test-pack depose bin/phpunit, qui prepare l'environnement de
-      # test ; vendor/bin/phpunit n'existe que si phpunit/phpunit est requis
-      # en direct. Les deux sont acceptes, et la suite ne tourne qu'une fois :
-      # la rejouer apres un echec doublerait un journal que GitHub tronque.
-      - name: Tests
-        run: |
-          if [ -f bin/phpunit ]; then
-            php bin/phpunit
-          elif [ -x vendor/bin/phpunit ]; then
-            vendor/bin/phpunit
-          else
-            echo "⊘ **Tests** — PHPUnit absent. L'activer : \`composer require --dev symfony/test-pack\`" >> "$GITHUB_STEP_SUMMARY"
-            echo "PHPUnit absent — porte ignoree."
-          fi
-
-  # --- Porte 7 — job distinct, et non une etape du precedent : une suite de
-  # tests construit souvent son schema directement, sans passer par les
-  # migrations. Rejouees sur la meme base, celles-ci echoueraient sur
-  # « table ... already exists » — un faux echec qui ne dit rien de l'etat
-  # reel des migrations. Un job separe recoit une base neuve, ce qui
-  # supprime la seconde URL de base qu'il fallait auparavant bricoler.
-  migrations:
-    name: Schéma et migrations
-    needs: coherence
-    runs-on: ubuntu-latest
-    # Suit POSTGRES_VERSION du .env racine, comme PHP_VERSION ci-dessus.
-    services:
-      database:
-        image: postgres:18-alpine
-        env:
-          POSTGRES_USER: app
-          POSTGRES_PASSWORD: app
-          POSTGRES_DB: app
-        ports:
-          - 5432:5432
-        options: >-
-          --health-cmd "pg_isready -U app"
-          --health-interval 5s
-          --health-timeout 5s
-          --health-retries 10
-    steps:
-      - uses: actions/checkout@v7
-      - uses: ./.github/actions/php
-
-      - name: Schema en phase avec les entites
-        run: |
-          [ -f bin/console ] || { echo "bin/console absent — ignore."; exit 0; }
-          # Seule l'absence reelle de migrations fait passer la porte : un echec de
-          # migration l'annoncait auparavant comme une absence, en vert.
-          if ! ls migrations/*.php >/dev/null 2>&1; then
-            echo "Aucune migration Doctrine — porte ignoree."; exit 0
-          fi
           php bin/console doctrine:database:create --if-not-exists --no-interaction
           php bin/console doctrine:migrations:migrate --no-interaction
           php bin/console doctrine:schema:validate
 
-  # --- Agregateur : un seul controle requis par la protection de branche.
-  # Ajouter ou renommer une porte ne casse plus la regle GitHub en silence.
-  portes:
-    name: Portes qualité
-    needs: [coherence, securite, style, analyse, frontieres, tests, migrations]
-    if: always()
+      # Sans la feuille de style, toute page echoue au rendu sur « Unable to find asset
+      # "tailwindcss" » et des dizaines de tests tombent d'un coup.
+      - name: Compilation de la feuille de style
+        run: php bin/console tailwind:build
+
+      - name: Tests PHP
+        run: php bin/phpunit
+
+  # Parcours d'interface (Playwright) etiquetes @smoke : un vrai navigateur sur le stack de developpement.
+  # Court et representatif. Le parcours COMPLET (`make test-ui`) se joue en local avant la fusion
+  # (`make avant-merge`). Sur une PR : seulement si l'interface change (sortie ui de statique).
+  interface:
+    name: Parcours d'interface (smoke)
+    needs: [statique, tests]
+    if: github.event_name != 'pull_request' || needs.statique.outputs.ui == 'true'
     runs-on: ubuntu-latest
+    timeout-minutes: 30
     defaults:
       run:
         working-directory: .
     steps:
-      # Par env: et non en interpolation directe — un resultat interpole est
-      # recopie dans le corps du script avant execution.
-      - name: Verdict des portes
-        env:
-          RESULTATS: ${{ join(needs.*.result, ' ') }}
-        run: |
-          echo "Resultats : $RESULTATS"
-          case "$RESULTATS" in
-            *failure*|*cancelled*)
-              echo "Au moins une porte qualite a cede." >&2
-              exit 1
-              ;;
-          esac
-          echo "Toutes les portes qualite sont vertes."
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
+      # Le .env racine fixe l'identifiant de l'utilisateur du poste de developpement ;
+      # le runner a le sien, et l'image doit pouvoir ecrire dans app/ (monte en volume).
+      # Exportes pour toutes les commandes suivantes : sinon compose les relit du .env
+      # et juge la configuration changee.
+      - name: Demarrer le stack de developpement
+        run: |
+          echo "USER_ID=$(id -u)" >> "$GITHUB_ENV"
+          echo "GROUP_ID=$(id -g)" >> "$GITHUB_ENV"
+          USER_ID=$(id -u) GROUP_ID=$(id -g) docker compose up -d --wait
+
+      # app/.env.dev ne porte aucun APP_SECRET (incident du 2026-08-27) : un clone neuf doit generer le sien.
+      - name: Secret de developpement
+        run: docker compose exec -T php sh -c 'echo "APP_SECRET=$(openssl rand -hex 16)" >> .env.local'
+
+      - name: Migrations et feuille de style
+        run: |
+          docker compose exec -T php php bin/console doctrine:migrations:migrate --no-interaction
+          docker compose exec -T php php bin/console tailwind:build
+
+      - name: Parcours d'interface
+        run: outils/e2e.sh --smoke
+
+      - name: Journaux du stack en cas d'echec
+        if: failure()
+        run: docker compose logs --tail=200 php
 
   deploiement-staging:
     name: Déploiement — staging
-    needs: portes
+    needs: [statique, tests, interface]
     # Deux gardes cumulees :
     #   - jamais sur une pull request, ni depuis une autre branche : une PR
     #     d'un depot tiers deploierait du code non relu ;
@@ -287,7 +216,7 @@ jobs:
     #     garde le meme workflow sans rien livrer. Comparaison a « oui » et
     #     non a « non vide », sinon DEPLOIEMENT_STAGING = non activerait le
     #     deploiement.
-    if: github.event_name == 'push' && github.ref == 'refs/heads/develop' && vars.DEPLOIEMENT_STAGING == 'oui'
+    if: github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/develop' && vars.DEPLOIEMENT_STAGING == 'oui'
     runs-on: ubuntu-latest
 
     # Deux deploiements simultanes visent le meme stack sur l'hote : on
@@ -364,7 +293,7 @@ jobs:
 
   deploiement-prod:
     name: Déploiement — prod
-    needs: portes
+    needs: [statique, tests, interface]
     # Deux gardes cumulees :
     #   - jamais sur une pull request, ni depuis une autre branche : une PR
     #     d'un depot tiers deploierait du code non relu ;
