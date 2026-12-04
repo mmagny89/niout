@@ -3,7 +3,7 @@
 #
 # Les portes s'enchainent (`needs`) : une porte rouge arrete les suivantes, sans minute perdue.
 #
-#   statique ──► tests ──► interface (@smoke) ──► deploiement
+#   statique ──► tests ──► image, interface (@smoke) ──► deploiement
 #
 #   - pull_request (hors brouillon) : statique, tests ; interface (@smoke) seulement si
 #     l'interface change (templates, assets, public, translations, e2e, docker, compose) ;
@@ -76,6 +76,8 @@ jobs:
     outputs:
       # « true » quand l'interface a pu changer : decide du job interface sur une PR.
       ui: ${{ steps.perimetre.outputs.ui }}
+      # « true » quand l'image a pu changer : decide du job image sur une PR.
+      image: ${{ steps.perimetre.outputs.image }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -83,15 +85,18 @@ jobs:
           # de quoi lister les fichiers touches, sans cloner l'historique.
           fetch-depth: 2
 
-      - name: Perimetre de l'interface
+      - name: Perimetre de l'interface et de l'image
         id: perimetre
         run: |
           if [ "${{ github.event_name }}" != "pull_request" ]; then
             echo "ui=true" >> "$GITHUB_OUTPUT"
+            echo "image=true" >> "$GITHUB_OUTPUT"
           else
-            git diff --name-only HEAD^1 HEAD 2>/dev/null \
-              | grep -qE '^(app/(templates|assets|public|translations)/|e2e/|docker/|compose.*\.yml$)' \
+            fichiers=$(git diff --name-only HEAD^1 HEAD 2>/dev/null || true)
+            echo "$fichiers" | grep -qE '^(app/(templates|assets|public|translations)/|e2e/|docker/|compose.*\.yml$)' \
               && echo "ui=true" >> "$GITHUB_OUTPUT" || echo "ui=false" >> "$GITHUB_OUTPUT"
+            echo "$fichiers" | grep -qE '^(docker/|compose.*\.yml$|\.env$|app/composer\.(json|lock)$)' \
+              && echo "image=true" >> "$GITHUB_OUTPUT" || echo "image=false" >> "$GITHUB_OUTPUT"
           fi
 
       - uses: ./.github/actions/php
@@ -164,6 +169,44 @@ jobs:
       - name: Tests PHP
         run: php bin/phpunit
 
+  # Porte 3a : l'image de production se construit (stage prod), sans publication. Un Dockerfile casse
+  # ne se voit sinon qu'au deploiement. Sur une PR : seulement si l'image change (sortie image de statique).
+  image:
+    name: Image — build du stage prod
+    needs: [statique, tests]
+    if: github.event_name != 'pull_request' || needs.statique.outputs.image == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    defaults:
+      run:
+        working-directory: .
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      # Les ARG du Dockerfile qui ont une valeur dans le .env racine : une seule source de versions.
+      - name: Versions du .env racine
+        id: versions
+        run: |
+          args=""
+          for a in $(sed -n 's/^ARG \([A-Z_]*\)$/\1/p' docker/php/Dockerfile | sort -u); do
+            v=$(sed -n "s/^$a=//p" .env | head -n1)
+            [ -n "$v" ] && args="$args$a=$v"$'\n'
+          done
+          { echo "args<<EOF"; printf '%s' "$args"; echo "EOF"; } >> "$GITHUB_OUTPUT"
+
+      - uses: docker/setup-buildx-action@v4
+
+      - name: docker build (stage prod)
+        uses: docker/build-push-action@v7
+        with:
+          context: .
+          file: docker/php/Dockerfile
+          target: prod
+          push: false
+          build-args: ${{ steps.versions.outputs.args }}
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+
   # Parcours d'interface (Playwright) etiquetes @smoke : un vrai navigateur sur le stack de developpement.
   # Court et representatif. Le parcours COMPLET (`make test-ui`) se joue en local avant la fusion
   # (`make avant-merge`). Sur une PR : seulement si l'interface change (sortie ui de statique).
@@ -178,6 +221,12 @@ jobs:
         working-directory: .
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      # app/ est monte en volume dans le conteneur : sur un clone neuf, vendor/ n'existe pas
+      # (ignore par git) et le healthcheck, qui lance bin/console, echoue sur « Dependencies are
+      # missing » — « container niout-dev-php is unhealthy », sans autre indice. Il faut donc les
+      # dependances AVANT `up --wait`. L'action pose son propre working-directory (app).
+      - uses: ./.github/actions/php
 
       # Le .env racine fixe l'identifiant de l'utilisateur du poste de developpement ;
       # le runner a le sien, et l'image doit pouvoir ecrire dans app/ (monte en volume).
@@ -207,7 +256,7 @@ jobs:
 
   deploiement-staging:
     name: Déploiement — staging
-    needs: [statique, tests, interface]
+    needs: [statique, tests, interface, image]
     # Deux gardes cumulees :
     #   - jamais sur une pull request, ni depuis une autre branche : une PR
     #     d'un depot tiers deploierait du code non relu ;
@@ -293,7 +342,7 @@ jobs:
 
   deploiement-prod:
     name: Déploiement — prod
-    needs: [statique, tests, interface]
+    needs: [statique, tests, interface, image]
     # Deux gardes cumulees :
     #   - jamais sur une pull request, ni depuis une autre branche : une PR
     #     d'un depot tiers deploierait du code non relu ;
